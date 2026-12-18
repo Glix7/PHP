@@ -1,0 +1,7 @@
+/vendor/
+/var/*.sqlite
+/var/*.sqlite-*
+/.env
+/.env.*
+!/config/local.example.php
+/config/local.php

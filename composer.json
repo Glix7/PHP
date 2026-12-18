@@ -1,0 +1,16 @@
+{
+  "name": "starter/expense-tracker",
+  "description": "A beginner-friendly PHP expense tracker",
+  "type": "project",
+  "require": {
+    "php": "^8.2",
+    "ext-pdo": "*",
+    "ext-pdo_sqlite": "*",
+    "ext-mbstring": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "App\\": "src/"
+    }
+  }
+}
