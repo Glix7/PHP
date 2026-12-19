@@ -120,6 +120,15 @@ final class AuthController extends BaseController
             ]);
             $userId = (int) $this->pdo->lastInsertId();
 
+            $cashAccount = $this->pdo->prepare(
+                'INSERT INTO accounts (user_id, name, payment_method) VALUES (:user_id, :name, :method)'
+            );
+            $cashAccount->execute([
+                'user_id' => $userId,
+                'name' => 'Cash',
+                'method' => 'cash',
+            ]);
+
             $userCount = (int) $this->pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
             if ($userCount === 1) {
                 $adoptEntries = $this->pdo->prepare('UPDATE entries SET user_id = :user_id WHERE user_id IS NULL');

@@ -4,100 +4,79 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Finance\EntryService;
+use App\Finance\ReceiptStorage;
 use DateTimeImmutable;
 use PDO;
 
 final class EntryController extends BaseController
 {
-    public function __construct(private readonly PDO $pdo)
+    private EntryService $entries;
+    private ReceiptStorage $receipts;
+
+    public function __construct(private readonly PDO $pdo, string $receiptDirectory)
     {
-    }
-
-    public function index(int $userId): void
-    {
-        $categoryFilter = $_GET['category'] ?? '';
-        $filters = [
-            'month' => $this->validMonth($_GET['month'] ?? ''),
-            'category' => is_string($categoryFilter) ? trim($categoryFilter) : '',
-        ];
-        $where = ['user_id = :user_id'];
-        $parameters = ['user_id' => $userId];
-
-        if ($filters['month'] !== '') {
-            $where[] = 'entry_date >= :month_start AND entry_date < :next_month';
-            $monthStart = DateTimeImmutable::createFromFormat('!Y-m', $filters['month']);
-            $parameters['month_start'] = $monthStart->format('Y-m-01');
-            $parameters['next_month'] = $monthStart->modify('first day of next month')->format('Y-m-d');
-        }
-
-        if ($filters['category'] !== '') {
-            $where[] = 'category = :category';
-            $parameters['category'] = $filters['category'];
-        }
-
-        $whereSql = ' WHERE ' . implode(' AND ', $where);
-        $entriesStatement = $this->pdo->prepare(
-            'SELECT id, type, category, amount_cents, entry_date, note
-             FROM entries' . $whereSql . ' ORDER BY entry_date DESC, id DESC'
-        );
-        $entriesStatement->execute($parameters);
-
-        $totalsStatement = $this->pdo->prepare(
-            "SELECT
-                COALESCE(SUM(CASE WHEN type = 'income' THEN amount_cents ELSE 0 END), 0) AS income_cents,
-                COALESCE(SUM(CASE WHEN type = 'expense' THEN amount_cents ELSE 0 END), 0) AS expense_cents
-             FROM entries" . $whereSql
-        );
-        $totalsStatement->execute($parameters);
-
-        $categoryStatement = $this->pdo->prepare(
-            'SELECT DISTINCT category FROM entries WHERE user_id = :user_id ORDER BY category'
-        );
-        $categoryStatement->execute(['user_id' => $userId]);
-        $categories = $categoryStatement->fetchAll(PDO::FETCH_COLUMN);
-        $editingEntry = null;
-        $editId = filter_input(INPUT_GET, 'edit', FILTER_VALIDATE_INT);
-
-        if ($editId !== null && $editId !== false) {
-            $editStatement = $this->pdo->prepare('SELECT * FROM entries WHERE id = :id AND user_id = :user_id');
-            $editStatement->execute(['id' => $editId, 'user_id' => $userId]);
-            $editingEntry = $editStatement->fetch();
-
-            if ($editingEntry === false) {
-                http_response_code(404);
-                $editingEntry = null;
-            }
-        }
-
-        $this->render('entries/index.php', [
-            'entries' => $entriesStatement->fetchAll(),
-            'totals' => $totalsStatement->fetch(),
-            'categories' => $categories,
-            'filters' => $filters,
-            'editingEntry' => $editingEntry,
-            'errors' => [],
-            'formValues' => $this->emptyFormValues(),
-        ]);
+        $this->entries = new EntryService($pdo);
+        $this->receipts = new ReceiptStorage($pdo, $receiptDirectory);
     }
 
     public function store(int $userId): void
     {
         $this->verifyCsrfToken();
         $values = $this->readFormValues();
-        $validated = $this->validate($values);
+        $errors = $this->validate($values);
 
-        if ($validated['errors'] !== []) {
-            $this->renderWithErrors($values, $validated['errors'], $userId);
-            return;
+        if ($errors !== []) {
+            $this->flash('error', implode(' ', $errors));
+            $this->redirect('/');
         }
 
-        $statement = $this->pdo->prepare(
-            'INSERT INTO entries (user_id, type, category, amount_cents, entry_date, note)
-             VALUES (:user_id, :type, :category, :amount_cents, :entry_date, :note)'
-        );
-        $statement->execute($validated['data'] + ['user_id' => $userId]);
+        try {
+            $accountId = $this->resolveAccount($userId, $values);
+        } catch (\InvalidArgumentException $exception) {
+            $this->flash('error', $exception->getMessage());
+            $this->redirect('/');
+        }
 
-        $this->redirect('/');
+        try {
+            $categoryId = $this->entries->ensureCategory($userId, $values['category']);
+            $this->pdo->beginTransaction();
+            $statement = $this->pdo->prepare(
+                'INSERT INTO entries
+                    (user_id, type, category, category_id, amount_cents, entry_date, tx_date, note, account_id)
+                 VALUES
+                    (:user_id, :type, :category, :category_id, :amount_cents, :entry_date, :tx_date, :note, :account_id)'
+            );
+            $statement->execute([
+                'user_id' => $userId,
+                'type' => $values['type'],
+                'category' => $values['category'],
+                'category_id' => $categoryId,
+                'amount_cents' => $values['amount_cents'],
+                'entry_date' => $values['date'],
+                'tx_date' => $values['date'],
+                'note' => $values['note'],
+                'account_id' => $accountId,
+            ]);
+            $entryId = (int) $this->pdo->lastInsertId();
+            $this->entries->syncTags($userId, $entryId, $values['tags']);
+            $this->receipts->attachUploadedFile($userId, $entryId, $_FILES['receipt'] ?? []);
+            $this->pdo->commit();
+            $this->flash('success', 'Entry added.');
+        } catch (\InvalidArgumentException $exception) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            $this->flash('error', $exception->getMessage());
+            $this->redirect('/');
+        } catch (\Throwable $exception) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $exception;
+        }
+
+        $this->redirect($this->returnPath());
     }
 
     public function update(int $userId): void
@@ -105,95 +84,186 @@ final class EntryController extends BaseController
         $this->verifyCsrfToken();
         $values = $this->readFormValues();
         $id = filter_var($values['id'], FILTER_VALIDATE_INT);
-
         if ($id === false || $id < 1) {
             http_response_code(400);
             echo 'A valid entry ID is required.';
             return;
         }
 
-        $validated = $this->validate($values);
-        if ($validated['errors'] !== []) {
-            $this->renderWithErrors($values, $validated['errors'], $userId, $id);
+        $existing = $this->findEntry($id, $userId);
+        if ($existing === null) {
+            http_response_code(404);
+            echo 'Entry not found.';
             return;
         }
 
-        $statement = $this->pdo->prepare(
-            'UPDATE entries
-             SET type = :type, category = :category, amount_cents = :amount_cents,
-                 entry_date = :entry_date, note = :note
-             WHERE id = :id AND user_id = :user_id'
-        );
-        $statement->execute($validated['data'] + ['id' => $id, 'user_id' => $userId]);
+        $errors = $this->validate($values);
+        if ($errors !== []) {
+            $this->flash('error', implode(' ', $errors));
+            $this->redirect('/?edit=' . $id);
+        }
 
-        $this->redirect('/');
+        try {
+            $accountId = $this->resolveAccount($userId, $values);
+        } catch (\InvalidArgumentException $exception) {
+            $this->flash('error', $exception->getMessage());
+            $this->redirect('/?edit=' . $id);
+        }
+        $this->pdo->beginTransaction();
+        try {
+            $categoryId = $this->entries->ensureCategory($userId, $values['category']);
+            $statement = $this->pdo->prepare(
+                'UPDATE entries
+                 SET type = :type, category = :category, category_id = :category_id,
+                     amount_cents = :amount_cents, entry_date = :entry_date, tx_date = :tx_date,
+                     note = :note, account_id = :account_id
+                 WHERE id = :id AND user_id = :user_id'
+            );
+            $statement->execute([
+                'type' => $values['type'],
+                'category' => $values['category'],
+                'category_id' => $categoryId,
+                'amount_cents' => $values['amount_cents'],
+                'entry_date' => $values['date'],
+                'tx_date' => $values['date'],
+                'note' => $values['note'],
+                'account_id' => $accountId,
+                'id' => $id,
+                'user_id' => $userId,
+            ]);
+            $this->entries->syncTags($userId, $id, $values['tags']);
+            $this->receipts->attachUploadedFile($userId, $id, $_FILES['receipt'] ?? []);
+            $this->pdo->commit();
+        } catch (\InvalidArgumentException $exception) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            $this->flash('error', $exception->getMessage());
+            $this->redirect('/?edit=' . $id);
+        } catch (\Throwable $exception) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $exception;
+        }
+
+        $this->flash('success', 'Entry updated.');
+        $this->redirect($this->returnPath());
     }
 
     public function delete(int $userId): void
     {
         $this->verifyCsrfToken();
-        $id = filter_input(INPUT_POST, 'id', FILTER_VALIDATE_INT);
-
-        if ($id === null || $id === false || $id < 1) {
+        $id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT);
+        if ($id === false || $id === null || $id < 1) {
             http_response_code(400);
             echo 'A valid entry ID is required.';
             return;
         }
 
+        if ($this->findEntry($id, $userId) === null) {
+            http_response_code(404);
+            echo 'Entry not found.';
+            return;
+        }
+
+        $this->receipts->removeForEntry($userId, $id);
         $statement = $this->pdo->prepare('DELETE FROM entries WHERE id = :id AND user_id = :user_id');
         $statement->execute(['id' => $id, 'user_id' => $userId]);
 
-        $this->redirect('/');
-    }
-
-    private function renderWithErrors(array $values, array $errors, int $userId, ?int $editingId = null): void
-    {
-        $entriesStatement = $this->pdo->prepare(
-            'SELECT id, type, category, amount_cents, entry_date, note
-             FROM entries WHERE user_id = :user_id ORDER BY entry_date DESC, id DESC'
-        );
-        $entriesStatement->execute(['user_id' => $userId]);
-        $totalsStatement = $this->pdo->prepare(
-            "SELECT
-                COALESCE(SUM(CASE WHEN type = 'income' THEN amount_cents ELSE 0 END), 0) AS income_cents,
-                COALESCE(SUM(CASE WHEN type = 'expense' THEN amount_cents ELSE 0 END), 0) AS expense_cents
-             FROM entries WHERE user_id = :user_id"
-        );
-        $totalsStatement->execute(['user_id' => $userId]);
-
-        $editingEntry = null;
-        if ($editingId !== null) {
-            $statement = $this->pdo->prepare('SELECT * FROM entries WHERE id = :id AND user_id = :user_id');
-            $statement->execute(['id' => $editingId, 'user_id' => $userId]);
-            $editingEntry = $statement->fetch() ?: null;
-        }
-
-        $categoryStatement = $this->pdo->prepare(
-            'SELECT DISTINCT category FROM entries WHERE user_id = :user_id ORDER BY category'
-        );
-        $categoryStatement->execute(['user_id' => $userId]);
-
-        $this->render('entries/index.php', [
-            'entries' => $entriesStatement->fetchAll(),
-            'totals' => $totalsStatement->fetch(),
-            'categories' => $categoryStatement->fetchAll(PDO::FETCH_COLUMN),
-            'filters' => ['month' => '', 'category' => ''],
-            'editingEntry' => $editingEntry,
-            'errors' => $errors,
-            'formValues' => $values,
-        ]);
+        $this->flash('success', 'Entry deleted.');
+        $this->redirect($this->returnPath());
     }
 
     private function readFormValues(): array
     {
+        $amount = $this->postedString('amount');
+
         return [
             'id' => $this->postedString('id'),
             'type' => $this->postedString('type', 'expense'),
             'category' => $this->postedString('category'),
-            'amount' => $this->postedString('amount'),
-            'entry_date' => $this->postedString('entry_date'),
+            'amount_cents' => EntryService::amountToCents($amount),
+            'date' => $this->postedString('entry_date'),
             'note' => $this->postedString('note'),
+            'tags' => $this->postedString('tags'),
+            'account_id' => $this->postedString('account_id'),
         ];
+    }
+
+    private function validate(array $values): array
+    {
+        $errors = [];
+        if (!in_array($values['type'], ['income', 'expense'], true)) {
+            $errors[] = 'Choose income or expense.';
+        }
+        if ($values['category'] === '' || mb_strlen($values['category']) > 50) {
+            $errors[] = 'Category is required and must be 50 characters or fewer.';
+        }
+        if ($values['amount_cents'] === null) {
+            $errors[] = 'Enter an amount greater than zero with up to two decimal places.';
+        }
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', $values['date']);
+        $dateErrors = DateTimeImmutable::getLastErrors();
+        if ($date === false
+            || ($dateErrors !== false && ($dateErrors['warning_count'] > 0 || $dateErrors['error_count'] > 0))
+            || $date->format('Y-m-d') !== $values['date']) {
+            $errors[] = 'Enter a valid transaction date.';
+        }
+        if (mb_strlen($values['note']) > 1000) {
+            $errors[] = 'Note must be 1,000 characters or fewer.';
+        }
+        if (mb_strlen($values['tags']) > 400) {
+            $errors[] = 'Tags must fit within 400 characters.';
+        }
+        $tags = preg_split('/[,;\n]+/', $values['tags']) ?: [];
+        $tagNames = [];
+        foreach ($tags as $tag) {
+            $tag = trim($tag);
+            if ($tag !== '' && mb_strlen($tag) > 40) {
+                $errors[] = 'Each tag must be 40 characters or fewer.';
+                break;
+            }
+            if ($tag !== '') {
+                $tagNames[mb_strtolower($tag)] = true;
+            }
+        }
+        if (count($tagNames) > 10) {
+            $errors[] = 'Use no more than 10 tags for an entry.';
+        }
+
+        return $errors;
+    }
+
+    private function resolveAccount(int $userId, array $values): ?int
+    {
+        if ($values['account_id'] === '') {
+            $statement = $this->pdo->prepare(
+                'SELECT id FROM accounts WHERE user_id = :user_id AND payment_method = :method ORDER BY id LIMIT 1'
+            );
+            $statement->execute(['user_id' => $userId, 'method' => 'cash']);
+            $id = $statement->fetchColumn();
+
+            return $id === false ? null : (int) $id;
+        }
+
+        $accountId = filter_var($values['account_id'], FILTER_VALIDATE_INT);
+        if ($accountId === false || $accountId < 1 || !$this->entries->accountBelongsToUser($accountId, $userId)) {
+            throw new \InvalidArgumentException('Choose one of your own payment accounts.');
+        }
+
+        return $accountId;
+    }
+
+    private function findEntry(int $id, int $userId): ?array
+    {
+        $statement = $this->pdo->prepare(
+            'SELECT * FROM entries WHERE id = :id AND user_id = :user_id'
+        );
+        $statement->execute(['id' => $id, 'user_id' => $userId]);
+        $entry = $statement->fetch();
+
+        return $entry === false ? null : $entry;
     }
 
     private function postedString(string $key, string $default = ''): string
@@ -203,89 +273,18 @@ final class EntryController extends BaseController
         return is_string($value) ? trim($value) : '';
     }
 
-    private function emptyFormValues(): array
+    private function returnPath(): string
     {
-        return [
-            'id' => '',
-            'type' => 'expense',
-            'category' => '',
-            'amount' => '',
-            'entry_date' => date('Y-m-d'),
-            'note' => '',
-        ];
-    }
-
-    private function validate(array $values): array
-    {
-        $errors = [];
-        $amountPattern = '/^\d{1,9}(?:\.\d{1,2})?$/';
-
-        if (!in_array($values['type'], ['income', 'expense'], true)) {
-            $errors[] = 'Choose income or expense.';
+        $month = $_POST['return_month'] ?? '';
+        $category = $_POST['return_category'] ?? '';
+        $query = $_POST['return_q'] ?? '';
+        $params = [];
+        foreach (['month' => $month, 'category' => $category, 'q' => $query] as $key => $value) {
+            if (is_string($value) && $value !== '') {
+                $params[$key] = $value;
+            }
         }
 
-        if ($values['category'] === '' || mb_strlen($values['category']) > 50) {
-            $errors[] = 'Category is required and must be 50 characters or fewer.';
-        }
-
-        if (!preg_match($amountPattern, $values['amount'])) {
-            $errors[] = 'Enter an amount greater than zero with up to two decimal places.';
-        }
-
-        if (!$this->isValidDate($values['entry_date'])) {
-            $errors[] = 'Enter a valid date.';
-        }
-
-        if (mb_strlen($values['note']) > 1000) {
-            $errors[] = 'Note must be 1,000 characters or fewer.';
-        }
-
-        if ($errors !== []) {
-            return ['data' => [], 'errors' => $errors];
-        }
-
-        [$whole, $fraction] = array_pad(explode('.', $values['amount'], 2), 2, '');
-        $amountCents = ((int) $whole * 100) + (int) str_pad($fraction, 2, '0');
-
-        if ($amountCents < 1) {
-            return ['data' => [], 'errors' => ['Amount must be greater than zero.']];
-        }
-
-        return [
-            'data' => [
-                'type' => $values['type'],
-                'category' => $values['category'],
-                'amount_cents' => $amountCents,
-                'entry_date' => $values['entry_date'],
-                'note' => $values['note'],
-            ],
-            'errors' => [],
-        ];
-    }
-
-    private function isValidDate(string $date): bool
-    {
-        $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
-        $dateErrors = DateTimeImmutable::getLastErrors();
-
-        return $parsed !== false
-            && ($dateErrors === false || ($dateErrors['warning_count'] === 0 && $dateErrors['error_count'] === 0))
-            && $parsed->format('Y-m-d') === $date;
-    }
-
-    private function validMonth(mixed $month): string
-    {
-        if (!is_string($month) || !preg_match('/^\d{4}-\d{2}$/', $month)) {
-            return '';
-        }
-
-        $parsed = DateTimeImmutable::createFromFormat('!Y-m', $month);
-        $dateErrors = DateTimeImmutable::getLastErrors();
-
-        return $parsed !== false
-            && ($dateErrors === false || ($dateErrors['warning_count'] === 0 && $dateErrors['error_count'] === 0))
-            && $parsed->format('Y-m') === $month
-                ? $month
-                : '';
+        return '/' . ($params === [] ? '' : '?' . http_build_query($params));
     }
 }

@@ -1,6 +1,6 @@
 /vendor/
-/var/*.sqlite
-/var/*.sqlite-*
+/var/*
+!/var/.gitkeep
 /.env
 /.env.*
 !/config/local.example.php

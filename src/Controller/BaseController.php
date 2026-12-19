@@ -6,6 +6,19 @@ namespace App\Controller;
 
 abstract class BaseController
 {
+    protected function flash(string $type, string $message): void
+    {
+        $_SESSION['_flash'][] = ['type' => $type, 'message' => $message];
+    }
+
+    protected function consumeFlash(): array
+    {
+        $messages = $_SESSION['_flash'] ?? [];
+        unset($_SESSION['_flash']);
+
+        return is_array($messages) ? $messages : [];
+    }
+
     protected function verifyCsrfToken(): void
     {
         $submittedToken = $_POST['_csrf'] ?? '';
@@ -26,6 +39,7 @@ abstract class BaseController
             throw new \RuntimeException(sprintf('View template not found: %s', $templatePath));
         }
 
+        $viewData['flashMessages'] = $viewData['flashMessages'] ?? $this->consumeFlash();
         require $templatePath;
     }
 

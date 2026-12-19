@@ -11,43 +11,44 @@ final class Database
 {
     public static function connect(array $config): PDO
     {
-        $databasePath = $config['path'] ?? null;
+        $driver = $config['driver'] ?? 'sqlite';
 
-        if (!is_string($databasePath) || $databasePath === '') {
-            throw new RuntimeException('A SQLite database path must be configured.');
+        if ($driver === 'sqlite') {
+            $databasePath = $config['path'] ?? null;
+            if (!is_string($databasePath) || $databasePath === '') {
+                throw new RuntimeException('A SQLite database path must be configured.');
+            }
+
+            $directory = dirname($databasePath);
+            if (!is_dir($directory) && !mkdir($directory, 0775, true) && !is_dir($directory)) {
+                throw new RuntimeException(sprintf('Could not create database directory: %s', $directory));
+            }
+
+            $dsn = 'sqlite:' . $databasePath;
+            $username = null;
+            $password = null;
+        } elseif ($driver === 'mysql') {
+            $dsn = $config['dsn'] ?? null;
+            if (!is_string($dsn) || !str_starts_with($dsn, 'mysql:')) {
+                throw new RuntimeException('Set DB_DSN to a valid MySQL PDO DSN in config/local.php.');
+            }
+
+            $username = $config['username'] ?? null;
+            $password = $config['password'] ?? null;
+        } else {
+            throw new RuntimeException(sprintf('Unsupported database driver: %s', (string) $driver));
         }
 
-        $directory = dirname($databasePath);
-        if (!is_dir($directory) && !mkdir($directory, 0775, true) && !is_dir($directory)) {
-            throw new RuntimeException(sprintf('Could not create database directory: %s', $directory));
-        }
-
-        $pdo = new PDO('sqlite:' . $databasePath, options: [
+        $pdo = new PDO($dsn, $username, $password, [
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES => false,
         ]);
-        $pdo->exec('PRAGMA foreign_keys = ON');
 
-        $schemaPath = dirname(__DIR__) . '/schema.sql';
-        $schema = file_get_contents($schemaPath);
-        if ($schema === false) {
-            throw new RuntimeException(sprintf('Could not read database schema: %s', $schemaPath));
+        if ($driver === 'sqlite') {
+            $pdo->exec('PRAGMA foreign_keys = ON');
+            $pdo->exec('PRAGMA busy_timeout = 5000');
         }
-
-        $pdo->exec($schema);
-
-        $columns = $pdo->query('PRAGMA table_info(entries)')->fetchAll();
-        $hasUserId = array_reduce(
-            $columns,
-            static fn (bool $found, array $column): bool => $found || $column['name'] === 'user_id',
-            false
-        );
-
-        if (!$hasUserId) {
-            $pdo->exec('ALTER TABLE entries ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
-        }
-
-        $pdo->exec('CREATE INDEX IF NOT EXISTS idx_entries_user_id ON entries (user_id)');
 
         return $pdo;
     }
